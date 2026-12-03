@@ -1,6 +1,6 @@
 # Write room
 
-A React and TypeScript starter app a SaaS app credits and AI requests handled with Zorveus. Rewrite drafts, enforce customer allowances, inspect Activity, and add credits through a simulated checkout.
+A React and TypeScript starter for a SaaS writing app, with credits and AI requests handled by Zorveus. Stream rewrites, enforce customer allowances, inspect Activity, and add credits through a simulated checkout.
 
 The demo includes three accounts: Alex Morgan and Jordan Lee on Plus, and Sam Rivera on Plus Ultra. Each customer has an independent allowance and Activity history. The server selects the direct inference key for their plan.
 
@@ -81,6 +81,8 @@ The server reads `.env` at startup, preserving existing process environment valu
 
 Select an account, enter a draft or choose **Try a sample**, then select **Rewrite text**. Command/Ctrl + Enter also starts a rewrite. The editor supports focus mode, copy, clear and restore, and **Use as draft**.
 
+Rewrite text appears as the model sends it. If the stream stops unexpectedly, the editor keeps the text already received and marks it as partial. You can copy that text or select **Use as draft** after generation stops.
+
 Selecting an account loads its allowance and Activity. The first allowance read can create the customer in Zorveus. Switching accounts clears the editor and customer-specific UI state. Customer identities remain stable across sessions, so signing in again does not reset credits or history.
 
 Activity shows recorded usage, credit purchases, amounts, and statuses. Generation is not automatically retried. If a result is uncertain, inspect Activity before submitting another rewrite.
@@ -93,7 +95,7 @@ Select **Add credits**, choose a pack, then continue to the payment simulation:
 - 1,000 credits for $10
 - 2,500 credits for $25
 
-**Simulate payment** grants real Zorveus customer credits without collecting money. **Simulate decline** adds no credits. A successful grant refreshes the balance and Activity. Customer credits do not fund the organization wallet; inference still requires organization funding.
+**Pay** grants real Zorveus customer credits without collecting money. **Decline** adds no credits. A successful grant refreshes the balance and Activity. Customer credits do not fund the organization wallet; inference still requires organization funding.
 
 The service key needs `product_users:write` alongside `product_users:read`. For an existing setup, update that key's scopes in Zorveus or supply a replacement key in `.env`. Editing the manifest alone does not update remote permissions.
 
@@ -105,12 +107,29 @@ All runtime Zorveus API calls are in [server/zorveus.ts](server/zorveus.ts): rew
 
 The browser receives no credentials. Customer identity and plan selection come from trusted server state. The seeded sessions and checkout simulation are development features.
 
+Each rewrite also sends the account name through the SDK's `zorveusMetadata.displayName`. The SDK places it at `metadata.product_user.display_name`, alongside the external user ID and Activity metadata. The name comes from the signed-in account on the server. A name supplied by the browser does not override it.
+
+### Stream rewrites
+
+The browser requests `/api/rewrite` with `Accept: application/x-ndjson`. The server reads Zorveus SDK text deltas and sends `start`, `delta`, `done`, and `error` events as newline-delimited JSON. The Express server pipes these events to the browser without buffering the complete response. The browser decodes text across chunk boundaries and requires a `done` event before treating the rewrite as complete.
+
+Closing the page or switching accounts cancels the open request. A 60-second deadline covers the entire stream, including the response body. Generation has no automatic retries, and the server blocks concurrent rewrites for the same demo account. Activity and allowance refresh separately after generation stops. A usage record does not prove that the editor received a complete rewrite.
+
+### Handle thinking models and empty responses
+
+The app allows up to 4,096 output tokens per rewrite. Gemini thinking tokens share this budget with visible text. The earlier 700-token limit could be consumed entirely by thinking, leaving no rewrite text even though the provider recorded successful, chargeable usage. Gemini 4 models also receive `reasoning_effort: "low"` for this editing task. Other model families keep their own reasoning defaults.
+
+If a response ends at its token limit without text, the API reports `output_token_limit`. Other empty responses report `empty_completion`. Interrupted or timed-out streams preserve any text already received. The app can report these failures with status 502 even when the upstream request returned HTTP 200. For streams, an error after headers is carried in an `error` event. Check Activity before starting another rewrite when a result is uncertain.
+
 ## Check and package
 
 ```sh
 npm run check
+npm run test:http:stream
 npm run package
 ```
+
+The streaming HTTP check runs a local mock provider. It verifies that text reaches the browser connection before completion and that disconnecting cancels inference. It does not call a paid model or use the credentials in `.env`.
 
 The archive is written to `artifacts/saas-starter.tar.gz`. Packaging includes source, tests, the README, the manifest, and dependency files. It excludes `.env`, CLI state, and local artifacts, and refuses manifests containing applied resource IDs or credentials.
 

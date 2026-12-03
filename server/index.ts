@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { resolve } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import express from "express";
 import { readConfig } from "./config.js";
 import { baseConfig } from "../base/config.js";
@@ -43,7 +45,11 @@ app.use("/api", async (req, res) => {
       });
     return;
   }
+  const connection = new AbortController();
+  const disconnected = () => { if (!res.writableFinished) connection.abort(); };
+  res.on('close', disconnected);
   const request = new Request(`http://${host}${req.originalUrl}`, {
+    signal: connection.signal,
     method: req.method,
     headers: new Headers(
       Object.entries(req.headers).flatMap(([key, value]) =>
@@ -60,8 +66,14 @@ app.use("/api", async (req, res) => {
     const response = await api(request);
     res.status(response.status);
     response.headers.forEach((value, key) => res.setHeader(key, value));
-    res.send(await response.text());
+    if (response.headers.get('content-type')?.includes('application/x-ndjson') && response.body) {
+      res.flushHeaders();
+      await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream), res);
+    } else {
+      res.send(await response.text());
+    }
   } catch {
+    if (res.headersSent || res.destroyed) { res.destroy(); return; }
     res
       .status(500)
       .json({
@@ -71,6 +83,8 @@ app.use("/api", async (req, res) => {
           status: 500,
         },
       });
+  } finally {
+    res.off('close', disconnected);
   }
 });
 if (production) {

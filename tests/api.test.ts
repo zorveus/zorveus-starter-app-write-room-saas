@@ -58,8 +58,8 @@ describe('trusted customer routes', () => {
       expect(billing.allowance).toHaveBeenLastCalledWith(id, plan);
       await call('activity?externalUserId=other&cursor=opaque%2F%2B%3D', { cookie });
       expect(billing.activity).toHaveBeenLastCalledWith(id, 'opaque/+=');
-      const result = await (await call('rewrite', { cookie, body: { text: 'My draft', externalUserId: 'other', plan: 'premium', model: 'other', inferenceKey: 'other', allowance: '999', keyAlias: plan === 'plus' ? 'plus_ultra' : 'plus' } })).json();
-      expect(billing.rewrite).toHaveBeenLastCalledWith(id, 'My draft', result.activityId, plan);
+      const result = await (await call('rewrite', { cookie, body: { text: 'My draft', name: 'Forged name', displayName: 'Forged name', externalUserId: 'other', plan: 'premium', model: 'other', inferenceKey: 'other', allowance: '999', keyAlias: plan === 'plus' ? 'plus_ultra' : 'plus' } })).json();
+      expect(billing.rewrite).toHaveBeenLastCalledWith(id, 'My draft', result.activityId, plan, { displayName: account === 'a' ? 'Alex Morgan' : 'Sam Rivera' });
       expect(result.activityId).toMatch(/^rewrite_/);
       expect(JSON.stringify(result)).not.toContain('secret-sentinel');
     }

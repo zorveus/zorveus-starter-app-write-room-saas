@@ -19,9 +19,9 @@ describe('credit purchase interface', () => {
     expect(fetcher).not.toHaveBeenCalled();
     expect(screen.getByText(/No real payment is collected/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    await screen.findByRole('button', { name: 'Simulate payment' });
+    await screen.findByRole('button', { name: 'Pay' });
     expect(fulfilled).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Simulate payment' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pay' }));
     await screen.findByText('A little more room.');
     expect(fulfilled).toHaveBeenCalledTimes(1);
     expect(screen.getByText('1000.00 credits added for Fixture Customer.')).toBeTruthy();
@@ -36,7 +36,7 @@ describe('credit purchase interface', () => {
     vi.stubGlobal('fetch', fetcher);
     render(<CreditCheckout name="Fixture Customer" onClose={vi.fn()} onFulfilled={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Simulate payment' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Pay' }));
     await screen.findByRole('alert');
     fireEvent.click(screen.getByRole('button', { name: 'Retry same checkout' }));
     await waitFor(() => expect(screen.getByText('A little more room.')).toBeTruthy());

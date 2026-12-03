@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { request, RequestError } from './api';
+import { request, RequestError, streamRewrite } from './api';
 import { quantity, date } from './format';
 import { planNames } from './types';
 import { Icon } from './Icon';
@@ -108,6 +108,7 @@ function Workspace({ customer, ready }: { customer: Customer; ready: boolean }) 
   const [sourceText, setSourceText] = useState('');
   const [generating, setGenerating] = useState(false);
   const [generationError, setGenerationError] = useState('');
+  const [partialOutput, setPartialOutput] = useState(false);
   const [copyState, setCopyState] = useState('Copy text');
   const [editorMessage, setEditorMessage] = useState('');
   const [focused, setFocused] = useState(false);
@@ -115,15 +116,15 @@ function Workspace({ customer, ready }: { customer: Customer; ready: boolean }) 
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [latestId, setLatestId] = useState<string>();
-  const [confirmation, setConfirmation] = useState<'waiting' | 'unconfirmed' | 'recorded'>('waiting');
   const allowance = useRef<Load<Allowance>>({ state: 'empty' });
   const alive = useRef(true);
   const refreshLock = useRef(false);
   const refreshQueued = useRef(false);
   const generationLock = useRef(false);
+  const generationController = useRef<AbortController | undefined>(undefined);
   const draftRef = useRef<HTMLTextAreaElement>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; clearTimeout(copyTimer.current); }; }, []);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; generationController.current?.abort(); clearTimeout(copyTimer.current); }; }, []);
   useEffect(() => {
     if (!focused) return;
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setFocused(false); };
@@ -164,30 +165,38 @@ function Workspace({ customer, ready }: { customer: Customer; ready: boolean }) 
     window.addEventListener(creditsAddedEvent, listener);
     return () => window.removeEventListener(creditsAddedEvent, listener);
   }, [customer.account, ready]);
+  const latestRecorded = Boolean(latestId && activity.data?.items.some(item => item.activityId === latestId));
   useEffect(() => {
-    if (latestId && activity.data?.items.some(item => item.activityId === latestId)) setConfirmation('recorded');
-  }, [activity.data, latestId]);
-  useEffect(() => {
-    if (!latestId || confirmation === 'recorded') return;
+    if (generating || !latestId || latestRecorded) return;
     const first = window.setTimeout(() => void refresh(), 1500);
-    const last = window.setTimeout(() => { void refresh(); setConfirmation(value => value === 'recorded' ? value : 'unconfirmed'); }, 5000);
+    const last = window.setTimeout(() => void refresh(), 5000);
     return () => { clearTimeout(first); clearTimeout(last); };
-  }, [latestId, confirmation === 'recorded']);
+  }, [latestId, generating, latestRecorded]);
   async function rewrite() {
     if (!ready || !text.trim() || generationLock.current) return;
     generationLock.current = true;
     setGenerating(true); setGenerationError(''); setCopyState('Copy text'); setEditorMessage('');
+    const controller = new AbortController();
+    generationController.current = controller;
     const submitted = text;
     try {
-      const result = await request<Rewrite>('rewrite', { text: submitted });
+      const result = await streamRewrite(submitted, {
+        onStart: activityId => {
+          if (alive.current) setLatestId(activityId);
+        },
+        onUpdate: result => {
+          if (alive.current) { setOutput(result); setSourceText(submitted); setPartialOutput(true); }
+        },
+      }, controller.signal);
       if (!alive.current) return;
-      setOutput(result); setSourceText(submitted); setLatestId(result.activityId); setConfirmation('waiting'); setEditorMessage('Your rewrite is ready.');
+      setOutput(result); setPartialOutput(false); setSourceText(submitted); setLatestId(result.activityId); setEditorMessage('Your rewrite is ready.');
     } catch (e) {
       if (!alive.current) return;
       setGenerationError(errorText(e));
-      if (e instanceof RequestError && e.activityId) { setLatestId(e.activityId); setConfirmation('waiting'); }
+      if (e instanceof RequestError && e.activityId) setLatestId(e.activityId);
     } finally {
       generationLock.current = false;
+      generationController.current = undefined;
       if (alive.current) { setGenerating(false); void refresh(); }
     }
   }
@@ -231,7 +240,7 @@ function Workspace({ customer, ready }: { customer: Customer; ready: boolean }) 
         <div className={`sample-prompts ${text || clearedDraft ? 'is-collapsed' : ''}`} aria-hidden={Boolean(text || clearedDraft)} inert={Boolean(text || clearedDraft)}><div className="sample-content"><div className="sample-options"><button onClick={() => insertSample(sampleDraft)} disabled={generating}>Try a sample<Icon name="arrow" size={14} /></button></div></div></div>
         <div className="draft-meta"><span>{words} {words === 1 ? 'word' : 'words'}</span>{text.length > 5500 && <span className="near-limit">{(6000 - text.length).toLocaleString()} characters left</span>}</div>
       </div><div className="draft-output"><div className="draft-label"><h2>Your rewrite</h2>{output ? <button className={`text-button copy-button ${copyState === 'Copied' ? 'is-copied' : ''}`} onClick={() => void copy()}><Icon name={copyState === 'Copied' ? 'check' : 'copy'} size={14} /><span className="action-label" key={copyState}>{copyState}</span></button> : null}</div>
-        {output ? <div className="output-content" key={output.completionId}><p className="output-text">{output.text}</p>{output.finishReason === 'length' && <p className="inline-note">Output reached its token limit and may be incomplete.</p>}{generating && <p className="previous-output-note">Previous rewrite. Your new version is on its way.</p>}</div> : generating ? <div className="generating-state" role="status"><div className="writing-loader"><span /><span /><span /></div><p>Finding the right words…</p></div> : <div className="output-empty"><div className="manuscript-mark" aria-hidden="true"><span>Aa</span><i /><i /><i /><span className="manuscript-edit"><Icon name="pen" size={17} /></span></div><p>Your rewrite will appear here.</p></div>}
+        {output ? <div className="output-content" key={output.completionId || output.activityId}><p className="output-text">{output.text}</p>{output.finishReason === 'length' && <p className="inline-note">Output reached its token limit and may be incomplete.</p>}{partialOutput && !generating && <p className="inline-note">Partial rewrite. The connection ended before completion.</p>}{generating && <p className="previous-output-note">{output.activityId === latestId ? 'Writing…' : 'Previous rewrite. Your new version is on its way.'}</p>}</div> : generating ? <div className="generating-state" role="status"><div className="writing-loader"><span /><span /><span /></div><p>Finding the right words…</p></div> : <div className="output-empty"><div className="manuscript-mark" aria-hidden="true"><span>Aa</span><i /><i /><i /><span className="manuscript-edit"><Icon name="pen" size={17} /></span></div><p>Your rewrite will appear here.</p></div>}
         {output && <div className="output-meta"><span>{outputWords} {outputWords === 1 ? 'word' : 'words'}{text !== sourceText && <span className="changed-draft">Draft changed</span>}</span><button className="use-draft" onClick={useAsDraft} disabled={generating}><Icon name="undo" size={13} />Use as draft</button></div>}
       </div></div>
       <div className="editor-actions"><div className="editor-help" id="draft-help"><span className="sr-only">Rewrites use your {planNames[customer.plan]} AI allowance.</span><span className="keyboard-hint"><kbd>{mac ? '⌘' : 'Ctrl'}</kbd><kbd>Enter</kbd></span></div><button className="primary rewrite-button" onClick={() => void rewrite()} disabled={!canRewrite}>{generating ? <><Icon name="refresh" size={16} className="spinning" />Rewriting…</> : <>Rewrite text<Icon name="arrow" size={17} /></>}</button></div>
@@ -239,7 +248,6 @@ function Workspace({ customer, ready }: { customer: Customer; ready: boolean }) 
       {generationError && <div className="notice error generation-error" role="alert"><Icon name="info" size={18} /><p>{generationError}</p></div>}
     </section>
     <div className="usage-panels" inert={focused} aria-hidden={focused}><div className="usage-panels-inner">
-    {latestId && <div className={`confirmation ${confirmation}`} role="status"><span className="confirmation-icon"><Icon name={confirmation === 'recorded' ? 'check' : 'activity'} size={16} /></span><div><strong>{confirmation === 'recorded' ? 'Matching Activity found' : confirmation === 'waiting' ? 'Checking Activity for this request…' : 'Latest usage is pending confirmation'}</strong><details><summary>Details</summary><p>{confirmation === 'recorded' ? 'Activity reports the recorded amount and status.' : 'No matching entry is confirmed yet. This does not mean the request was free. Refresh usage to check again.'}</p><code>{latestId}</code>{output?.activityId === latestId && <code>Completion: {output.completionId}</code>}</details></div></div>}
     <section className="activity" aria-label="Customer Activity" id="activity"><div className="activity-heading"><div><h2><Icon name="activity" size={19} />Activity{activity.data && activity.data.items.length > 0 && <span className="activity-count">{activity.data.items.length}{activity.data.hasMore ? '+' : ''}</span>}</h2></div><button className="secondary" disabled={!ready || refreshing || loadingMore} onClick={() => void refresh()}><Icon name="refresh" size={14} className={refreshing ? 'spinning' : ''} />{refreshing ? 'Refreshing…' : 'Refresh usage'}</button></div>
       {allowance.current.state === 'failed' && <div className="notice error" role="alert"><Icon name="info" size={17} /><p>Allowance unavailable. {allowance.current.error}</p></div>}
       {activity.error && <div className="notice error" role="alert"><Icon name="info" size={17} /><p>Activity unavailable. {activity.error}</p></div>}
@@ -250,5 +258,5 @@ function Workspace({ customer, ready }: { customer: Customer; ready: boolean }) 
   </div>;
 }
 function ActivityRow({ item }: { item: ActivityItem }) {
-  return <tr><td><span className="activity-row-icon"><Icon name={item.type === 'usage' ? 'pen' : 'activity'} size={16} /></span><div className="activity-item-description"><strong>{item.label}</strong><small>{date(item.createdAt)}{item.model ? ` · ${item.model}` : ''}</small>{item.activityId && <details><summary>Reference</summary><code>{item.activityId}</code></details>}</div></td><td className="numeric" title={item.chargedUnits ?? undefined}>{item.type === 'usage' ? quantity(item.chargedUnits) : 'Not charged'}</td><td className="numeric" title={item.amount}>{quantity(item.amount)} <span className="currency">{item.currency}</span></td><td><span className={`status ${['completed', 'settled'].includes(item.status) ? 'is-complete' : ''}`}><i />{item.status}</span></td></tr>;
+  return <tr><td><span className="activity-row-icon"><Icon name={item.type === 'usage' ? 'pen' : 'activity'} size={16} /></span><div className="activity-item-description"><strong>{item.label}</strong><small>{date(item.createdAt)}{item.model ? ` · ${item.model}` : ''}</small>{item.activityId && <details><summary>Reference</summary><code>{item.activityId}</code></details>}</div></td><td className="numeric" title={item.chargedUnits ?? undefined}>{item.type === 'usage' ? quantity(item.chargedUnits) : 'Not charged'}</td><td className="numeric" title={item.amount}>{quantity(item.amount)} <span className="currency">{item.currency}</span></td><td><span className={`status ${['completed', 'settled', 'succeeded'].includes(item.status) ? 'is-complete' : ''}`}><i />{item.status}</span></td></tr>;
 }

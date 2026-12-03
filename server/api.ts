@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ZorveusError } from '@zorveus/sdk';
 import type { ServerConfig } from './config.js';
 import type { Billing } from './zorveus.js';
-import type { Customer } from '../src/types.js';
+import type { Customer, RewriteEvent } from '../src/types.js';
 import { CheckoutError, createDemoCheckout } from './demo-checkout.js';
 
 const customers = {
@@ -29,6 +29,10 @@ function upstreamFailure(error: unknown, extra = {}) {
   const selectorInvalid = code.includes('selector');
   const organizationUnfunded = code === 'zorveus_reservation_insufficient_balance';
   const message = organizationUnfunded ? 'Your Zorveus organization has insufficient funded balance for this request. Add funding in Zorveus, then try again. Customer plan credits do not fund the organization.'
+    : code === 'output_token_limit' ? 'The model used its token budget before producing rewrite text. Usage may still be charged. Check Activity before trying again.'
+    : code === 'empty_completion' ? 'The model returned no rewrite text. Usage may still be charged. Check Activity before trying again.'
+    : code === 'stream_timeout' ? 'The rewrite timed out. Any text received has been kept and may be incomplete. Check Activity before trying again.'
+    : code === 'stream_interrupted' ? 'The rewrite stream ended before completion. Any text received has been kept. Check Activity before trying again.'
     : selectorInvalid ? 'The plan credential is invalid. Use the direct Plus and Plus Ultra keys from the manifest.'
     : exhausted ? 'Your AI allowance cannot cover this request. Refresh your allowance to check the current policy.'
     : status === 403 ? 'Zorveus denied access. Check the customer-read scope and selected app.'
@@ -110,7 +114,41 @@ export function createApi(config: ServerConfig, billing: Billing | null, develop
       if (generating.has(account)) return failure('A rewrite is already in progress for this customer.', 'rewrite_in_progress', 409);
       const activityId = `rewrite_${randomUUID()}`;
       generating.add(account);
-      try { return json(await billing.rewrite(customer.externalId, body.text.trim(), activityId, customer.plan)); }
+      if (request.headers.get('accept')?.includes('application/x-ndjson')) {
+        const abort = new AbortController();
+        const signal = AbortSignal.any([request.signal, abort.signal]);
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const send = (event: RewriteEvent) => {
+              if (!signal.aborted) controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+            };
+            try {
+              send({ type: 'start', activityId });
+              const result = await billing.rewrite(customer.externalId, body.text.trim(), activityId, customer.plan, {
+                displayName: customer.name,
+                signal,
+                onDelta: (delta, completionId) => send({ type: 'delta', delta, completionId }),
+              });
+              send({ type: 'done', result });
+            } catch (error) {
+              const sanitized = await upstreamFailure(error, { activityId }).json();
+              send({ type: 'error', ...sanitized });
+            } finally {
+              generating.delete(account);
+              if (!abort.signal.aborted) controller.close();
+            }
+          },
+          cancel() { abort.abort(); },
+        });
+        return new Response(stream, { headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-store, no-transform',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Accel-Buffering': 'no',
+        } });
+      }
+      try { return json(await billing.rewrite(customer.externalId, body.text.trim(), activityId, customer.plan, { displayName: customer.name })); }
       catch (error) { return upstreamFailure(error, { activityId }); }
       finally { generating.delete(account); }
     }

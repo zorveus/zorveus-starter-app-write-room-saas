@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from '../src/App';
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const allowance = { remaining: '0', capAmount: '10', currency: 'USD', period: 'monthly', creditMode: 'enforce', overrunPolicy: 'limit_output', periodEnd: null };
@@ -64,6 +64,65 @@ describe('writing workspace', () => {
 });
 
 describe('editor interactions', () => {
+  it('shows streamed text before completion and prevents duplicate generation', async () => {
+    const fetcher = fixture();
+    const fallback = fetcher.getMockImplementation()!;
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+    fetcher.mockImplementation((path, init) => path === '/api/rewrite'
+      ? Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'application/x-ndjson' } }))
+      : fallback(path, init));
+    const send = (event: unknown) => controller.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+    render(<App />);
+    const draft = await screen.findByLabelText('Your draft');
+    fireEvent.change(draft, { target: { value: 'Original draft.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rewrite text' }));
+    await act(async () => {
+      send({ type: 'start', activityId: 'rewrite_stream' });
+      send({ type: 'delta', delta: 'The first words', completionId: 'completion_stream' });
+    });
+    expect(screen.getByText('The first words')).toBeTruthy();
+    expect(screen.getByText('Writing…')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Rewriting…' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(draft, { key: 'Enter', metaKey: true });
+    expect(fetcher.mock.calls.filter(([path]) => path === '/api/rewrite')).toHaveLength(1);
+    await act(async () => {
+      send({ type: 'delta', delta: ' arrive early.', completionId: 'completion_stream' });
+      send({ type: 'done', result: { text: 'The first words arrive early.', activityId: 'rewrite_stream', completionId: 'completion_stream', finishReason: 'stop' } });
+      controller.close();
+    });
+    expect(screen.getByText('The first words arrive early.')).toBeTruthy();
+    expect(screen.queryByText('Writing…')).toBeNull();
+    expect(screen.queryByText(/Partial rewrite/)).toBeNull();
+    expect((draft as HTMLTextAreaElement).value).toBe('Original draft.');
+  });
+
+  it('keeps partial text when streaming fails even if Activity records successful usage', async () => {
+    const fetcher = fixture();
+    const fallback = fetcher.getMockImplementation()!;
+    const wire = [
+      { type: 'start', activityId: 'rewrite_partial' },
+      { type: 'delta', delta: 'This text survives.', completionId: 'completion_partial' },
+      { type: 'error', activityId: 'rewrite_partial', error: { message: 'The rewrite stream ended before completion. Any text received has been kept.', code: 'stream_interrupted', status: 502 } },
+    ].map(event => JSON.stringify(event)).join('\n');
+    fetcher.mockImplementation((path, init) => path === '/api/rewrite'
+      ? Promise.resolve(new Response(wire, { headers: { 'Content-Type': 'application/x-ndjson' } }))
+      : path === '/api/activity'
+        ? Promise.resolve(Response.json({ items: [{ id: 'usage_partial', type: 'usage', label: 'Rewrote text', amount: '-0.01', currency: 'USD', status: 'succeeded', createdAt: '2026-11-30T12:00:00Z', model: 'fixture', chargedUnits: '1', activityId: 'rewrite_partial' }], hasMore: false, nextCursor: null }))
+        : fallback(path, init));
+    render(<App />);
+    fireEvent.change(await screen.findByLabelText('Your draft'), { target: { value: 'My draft.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rewrite text' }));
+    await screen.findByText(/Partial rewrite/);
+    expect(screen.getByText('This text survives.')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('stream_interrupted');
+    await screen.findByText('succeeded');
+    expect(screen.queryByText('Usage recorded')).toBeNull();
+    expect(fetcher.mock.calls.filter(([path]) => path === '/api/rewrite')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Use as draft' }));
+    expect((screen.getByLabelText('Your draft') as HTMLTextAreaElement).value).toBe('This text survives.');
+  });
+
   it('inserts a sample without generating and supports clearing and restoring the draft', async () => {
     const fetcher = fixture(); render(<App />);
     await screen.findByText('A clearer draft. Same voice.');

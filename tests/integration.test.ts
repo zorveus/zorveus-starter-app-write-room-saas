@@ -29,7 +29,7 @@ describe('public SDK integration', () => {
     expect(calls[0].headers.get('x-zorveus-upsert-product-user')).toBe('true');
     await billing.rewrite('customer_a', 'Original.', 'business_fixture', 'plus');
     expect(calls[1].url.href).toBe('http://localhost:4000/v1/chat/completions');
-    expect(calls[1].body.model).toBe('gemini/gemini-3.5-flash-lite');
+    expect(calls[1].body.model).toBe(config.model);
     expect(calls[1].body.metadata).not.toHaveProperty('key_alias');
     expect(calls[1].body.metadata).toMatchObject({ external_user_id: 'customer_a', usage_metadata: { activity_id: 'business_fixture', activity_label: 'Rewrote text' } });
     const page = await billing.activity('customer_a', 'opaque+/=');
@@ -110,6 +110,7 @@ it('uses the authenticated customer’s direct key through the SDK and preserves
       expect(['Bearer plus_fixture', 'Bearer ultra_fixture']).toContain(authorization);
       const alias = authorization === 'Bearer plus_fixture' ? 'plus' : 'plus_ultra';
       expect(body.metadata).not.toHaveProperty('key_alias');
+      expect(body.metadata.product_user.display_name).toBe(body.metadata.external_user_id === 'write-room-demo-a' ? 'Alex Morgan' : 'Sam Rivera');
       requests.push({ alias, customer: body.metadata.external_user_id, kind: 'rewrite' });
       if (body.messages[1].content === 'Controlled denial') return Response.json({ error: { code: 'zorveus_product_user_allowance_insufficient', message: 'Fixture allowance exhausted' } }, { status: 403 });
       return Response.json({ id: `completion_${alias}`, choices: [{ message: { content: `Output for ${alias}` }, finish_reason: 'stop' }] });
@@ -133,7 +134,7 @@ it('uses the authenticated customer’s direct key through the SDK and preserves
     const cookie = login.headers.get('set-cookie')!.split(';')[0];
     const allowance = await (await call('allowance?keyAlias=forged', cookie)).json();
     expect(allowance.capAmount).toBe(alias === 'plus' ? '10' : '30');
-    const output = await (await call('rewrite', cookie, { text: 'Draft', plan: 'forged', keyAlias: 'forged' })).json();
+    const output = await (await call('rewrite', cookie, { text: 'Draft', name: 'Forged name', displayName: 'Forged name', plan: 'forged', keyAlias: 'forged' })).json();
     expect(output.text).toBe(`Output for ${alias}`);
     expect(requests.filter(request => request.customer === customer).map(request => request.alias)).toEqual([alias, alias]);
     if (account === 'b') {

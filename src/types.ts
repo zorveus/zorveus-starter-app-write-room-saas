@@ -13,3 +13,8 @@ export interface ActivityItem {
 export interface ActivityPage { items: ActivityItem[]; nextCursor: string | null; hasMore: boolean }
 export interface Rewrite { text: string; activityId: string; completionId: string; finishReason: string | null }
 export interface ApiError { message: string; code: string; status: number }
+export type RewriteEvent =
+  | { type: 'start'; activityId: string }
+  | { type: 'delta'; delta: string; completionId: string }
+  | { type: 'done'; result: Rewrite }
+  | { type: 'error'; error: ApiError; activityId: string };
